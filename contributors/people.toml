@@ -121,3 +121,6 @@ display_name = "Terra854"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.justacalico]
+sync_github_name = true
