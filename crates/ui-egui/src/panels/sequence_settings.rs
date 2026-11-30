@@ -480,13 +480,14 @@ fn color(ui: &mut egui::Ui, d: &mut SequenceSettingsDraft, elems: &mut Elems) {
     elems.push(("sequenceSettings.autoToneMap".into(), r.rect, d.auto_tone_map.to_string()));
     row(ui, label_w, "HLG to SDR:", true, |ui| {
         let shown = filmcraft_color::HlgSdr::parse(&d.hlg_sdr).map_or(d.hlg_sdr.clone(), |h| t(h.label()).to_string());
-        let resp = craft_ui::ComboBox::from_id_salt("seq-settings-hlg-sdr").selected_text(&shown).width(220.0).show_ui(ui, |ui| {
+        let resp = crate::legacy_dropdown::Dropdown::from_id_salt("seq-settings-hlg-sdr").selected_text(&shown).width(220.0).show_ui(ui, |ui| {
             for h in filmcraft_color::HlgSdr::ALL {
                 let o = ui.selectable_value(&mut d.hlg_sdr, h.id().to_string(), t(h.label()));
                 elems.push((format!("sequenceSettings.hlgSdr.option.{}", h.id()), o.rect, h.label().to_string()));
             }
         });
-        elems.push(("sequenceSettings.hlgSdr".into(), resp.response.rect, shown));
+        let resp = crate::widgets::accessible_name(resp.response, t("HLG to SDR:"));
+        elems.push(("sequenceSettings.hlgSdr".into(), resp.rect, shown));
     });
 }
 
