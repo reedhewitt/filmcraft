@@ -231,6 +231,9 @@ struct Analyses {
     /// and sequence.
     clips: Vec<filmcraft_render::vfx::StabilizerClip>,
     clips_for: Option<(u64, Option<ItemId>)>,
+    /// The analyses of `clips` every clip using them is hidden for ([`Analyses::hidden`]), indexed
+    /// when the list is set: the scheduler asks per clip, under the lock the UI thread takes.
+    hidden_keys: HashSet<u64>,
     /// Analyses the frames on screen went without, most wanted first.
     current: Vec<u64>,
     /// Clips looked for among the analyses kept from before (memory or disk) without analysing.
@@ -269,8 +272,9 @@ impl Analyses {
         if self.clips_for == Some((v.revision, v.sequence)) {
             return;
         }
-        self.clips = filmcraft_render::vfx::stabilizer_clips(&v.project, v.sequence);
+        let clips = filmcraft_render::vfx::stabilizer_clips(&v.project, v.sequence);
         self.clips_for = Some((v.revision, v.sequence));
+        self.set_clips(clips);
         let keys: HashSet<u64> = self.clips.iter().map(|c| c.key).collect();
         self.settled.retain(|k| keys.contains(k));
         self.probed.retain(|k| keys.contains(k));
@@ -278,21 +282,33 @@ impl Analyses {
         self.current.retain(|k| keys.contains(k));
     }
 
-    /// Whether nothing of the clip `key` can be seen ([`filmcraft_render::vfx::StabilizerClip::hidden`]).
-    fn hidden(&self, key: u64) -> bool {
+    /// Take `clips` as the clip list, and index which of their analyses are hidden.
+    fn set_clips(&mut self, clips: Vec<filmcraft_render::vfx::StabilizerClip>) {
         // two clips of the same frames of a source share an analysis: it is needed as soon as
         // one of them can be seen
-        let mut uses = self.clips.iter().filter(|c| c.key == key).peekable();
-        uses.peek().is_some() && uses.all(|c| c.hidden)
+        let visible: HashSet<u64> = clips.iter().filter(|c| !c.hidden).map(|c| c.key).collect();
+        self.hidden_keys = clips.iter().filter(|c| c.hidden && !visible.contains(&c.key)).map(|c| c.key).collect();
+        self.clips = clips;
+    }
+
+    /// Whether nothing of the clip `key` can be seen ([`filmcraft_render::vfx::StabilizerClip::hidden`]).
+    fn hidden(&self, key: u64) -> bool {
+        self.hidden_keys.contains(&key)
     }
 
     /// The analyses the view needs now: those the frame on screen went without, then those of
     /// the clips under the playhead (not hidden ones: the picture doesn't show them).
     fn foreground(&self) -> Vec<u64> {
-        let mut keys: Vec<u64> = self.current.iter().copied().filter(|k| !self.settled.contains(k) && !self.hidden(*k)).collect();
+        let mut keys: Vec<u64> = Vec::new();
+        let mut seen = HashSet::new();
+        for &k in &self.current {
+            if !self.settled.contains(&k) && !self.hidden(k) && seen.insert(k) {
+                keys.push(k);
+            }
+        }
         if let Some(v) = &self.view {
-            for c in self.clips.iter().filter(|c| !self.hidden(c.key) && Some(c.sequence) == v.sequence && c.start <= v.playhead && v.playhead < c.end) {
-                if !self.settled.contains(&c.key) && !keys.contains(&c.key) {
+            for c in self.clips.iter().filter(|c| Some(c.sequence) == v.sequence && c.start <= v.playhead && v.playhead < c.end) {
+                if !self.settled.contains(&c.key) && !self.hidden(c.key) && seen.insert(c.key) {
                     keys.push(c.key);
                 }
             }
@@ -301,12 +317,14 @@ impl Analyses {
     }
 
     /// Every analysis still to run, in the order they run: hidden clips last.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn order(&self) -> Vec<u64> {
         let mut keys = self.foreground();
         if self.background {
+            let mut seen: HashSet<u64> = keys.iter().copied().collect();
             for hidden in [false, true] {
                 for c in self.clips.iter().filter(|c| self.hidden(c.key) == hidden) {
-                    if !self.settled.contains(&c.key) && !keys.contains(&c.key) {
+                    if !self.settled.contains(&c.key) && seen.insert(c.key) {
                         keys.push(c.key);
                     }
                 }
@@ -324,6 +342,7 @@ impl Analyses {
     }
 
     /// The next analysis to run, and whether it is a background one. None runs during playback.
+    #[cfg(not(target_arch = "wasm32"))]
     fn next(&mut self) -> Option<(filmcraft_render::vfx::StabilizerClip, bool)> {
         self.refresh();
         if self.view.as_ref().is_some_and(|v| v.playing) {
@@ -1739,7 +1758,8 @@ fn announce_settled(sh: &Shared, keys: Vec<FrameKey>) {
 
 /// The analysis thread: runs the Warp Stabilizer analyses, one at a time, in the order
 /// [`Analyses::next`] gives. The analysis itself runs on its own pool (`filmcraft_render`); this
-/// thread only waits, so no frame worker is held up meanwhile.
+/// thread only waits, so no frame worker is held up meanwhile. Not on wasm32: no thread runs it.
+#[cfg(not(target_arch = "wasm32"))]
 fn analysis_worker(sh: Arc<Shared>, pool: Arc<MediaPool>, services: Arc<dyn Services>, repaint: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>) {
     loop {
         let (clip, background, cancel, project) = {
@@ -2813,6 +2833,8 @@ mod tests {
         let clips = filmcraft_render::vfx::stabilizer_clips(&b.p, None);
         let first = clips.iter().find(|c| c.key == done).unwrap();
         assert_eq!(filmcraft_render::vfx::analyse_stabilizer(&b.p, first, &provider), filmcraft_render::vfx::AnalysisRun::Settled);
+        // the app shows its view first (each UI tick), the playhead past both clips
+        b.show(0, 1000);
         // a frame fetched ahead that went without the other clip's analysis
         let frame = super::FrameKey { target: Target::Sequence(b.seqs[0]), frame: 26, size: 1000, revision: 1, draft: false };
         let mut ahead = job(frame, &b.p);
@@ -2820,6 +2842,8 @@ mod tests {
         ahead.prio = 1;
         super::provisional(&b.server.shared, &ahead, vec![other]);
         assert!(b.server.shared.analyses.lock().unwrap().current.is_empty(), "not what the screen shows");
+        // while its analysis runs (or once it has), the view still doesn't want it now: it isn't stopped
+        assert!(b.until(60, |b| b.running() == Some(other) || b.settled(other)), "{:?}", b.started());
         b.show(0, 1000);
         assert!(b.until(60, |b| b.settled(done) && b.settled(other)), "{:?}", b.started());
         assert_eq!(b.started(), vec![other], "only the clip that needed it was analysed");
@@ -2939,14 +2963,51 @@ mod tests {
             end: filmcraft_time::Tick(start + 100),
             hidden,
         };
-        let mut a = super::Analyses { clips: vec![clip(1, true, 0), clip(2, false, 500)], clips_for: Some((1, Some(seq))), ..Default::default() };
+        let mut a = super::Analyses { clips_for: Some((1, Some(seq))), ..Default::default() };
+        a.set_clips(vec![clip(1, true, 0), clip(2, false, 500)]);
         a.current = vec![0xAB];
         assert!(!a.hidden(0xAB), "the visible clip needs it");
         assert_eq!(a.foreground(), vec![0xAB]);
-        a.clips[1].hidden = true;
+        a.set_clips(vec![clip(1, true, 0), clip(2, true, 500)]);
         assert!(a.hidden(0xAB), "all its clips hidden");
         assert!(a.foreground().is_empty());
         assert!(!a.hidden(0xCD), "a key no clip uses isn't hidden");
+    }
+
+    /// The queue lists each analysis once: what the view wants, then visible clips', then hidden
+    /// ones' in timeline order; a key shared with a visible clip is a visible one.
+    #[test]
+    fn the_analysis_queue_lists_each_key_once_hidden_last() {
+        use filmcraft_render::vfx::StabilizerClip;
+        let seq = filmcraft_project::ItemId(1);
+        let clip = |id: u64, key: u64, hidden: bool, start: i64| StabilizerClip {
+            key,
+            sequence: seq,
+            clip: filmcraft_project::ClipId(id),
+            effect: 2,
+            start: filmcraft_time::Tick(start),
+            end: filmcraft_time::Tick(start + 100),
+            hidden,
+        };
+        let project = Arc::new(filmcraft_project::Project::new("p"));
+        let view = super::View { revision: 1, project, sequence: Some(seq), playhead: filmcraft_time::Tick(650), playing: false };
+        let mut a = super::Analyses { clips_for: Some((1, Some(seq))), view: Some(view), background: true, ..Default::default() };
+        a.set_clips(vec![
+            clip(1, 0xA, true, 0),
+            clip(2, 0xB, true, 100),
+            clip(3, 0xC, false, 200),
+            clip(4, 0xA, false, 300),
+            clip(5, 0xD, false, 400),
+            clip(6, 0xE, true, 600),
+            clip(7, 0xD, false, 600),
+        ]);
+        a.current = vec![0xC, 0xC];
+        a.settled.insert(0xB);
+        // 0xD and 0xE are under the playhead (650), but 0xE is hidden
+        assert_eq!(a.foreground(), vec![0xC, 0xD]);
+        assert_eq!(a.order(), vec![0xC, 0xD, 0xA, 0xE]);
+        a.background = false;
+        assert_eq!(a.order(), vec![0xC, 0xD], "without background work only the view's");
     }
 
     /// A final frame on screen releases what the frame before it wanted: the clip it left is a
@@ -3004,7 +3065,8 @@ mod tests {
         };
         let project = Arc::new(filmcraft_project::Project::new("p"));
         let view = super::View { revision: 1, project, sequence: Some(seq), playhead: filmcraft_time::Tick(500), playing: false };
-        let mut a = super::Analyses { clips: vec![clip], clips_for: Some((1, Some(seq))), view: Some(view), background: true, ..Default::default() };
+        let mut a = super::Analyses { clips_for: Some((1, Some(seq))), view: Some(view), background: true, ..Default::default() };
+        a.set_clips(vec![clip]);
         let run = |a: &mut super::Analyses, background: bool| {
             let stop = Arc::new(AtomicBool::new(false));
             a.running = Some((0xA1, background, stop.clone()));
