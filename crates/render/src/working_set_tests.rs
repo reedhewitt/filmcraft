@@ -230,6 +230,21 @@ fn the_decoded_picture_covers_16_bit_4_4_4_with_alpha() {
 }
 
 #[test]
+fn a_float_image_sequence_counts_its_float_frames() {
+    // OpenEXR, Radiance HDR and DNG sequences decode every frame to f32 RGBA, 16 bytes a pixel
+    let (w, h) = (1080u32, 1920u32);
+    let held = filmcraft_frame::VideoFrame::transparent_f32(w, h).byte_size() as u64;
+    let (mut p, s) = project((w, h), 100.0);
+    let id = p.sequence(s).unwrap().video_tracks[0].items[0].item;
+    let Some(ItemKind::Media(m)) = p.item_mut(id).map(|i| &mut i.kind) else { panic!("media item") };
+    m.info.kind = MediaKind::ImageSequence;
+    m.info.video.as_mut().unwrap().pixel_format = "RGBA 16-bit float".into();
+    // the output as it is: the canvas, the decoded frame and its float image
+    let decoded = frame_working_set(&p, s, Tick::ZERO, RenderOptions::default()) - 2 * img(1080, 1920);
+    assert!(decoded >= held, "{decoded} < {held}");
+}
+
+#[test]
 fn an_adjustment_layer_motion_leaves_uncovered_counts_its_region() {
     let at = |scale: f64| {
         let (mut p, s) = project((1080, 1920), 100.0);
@@ -252,4 +267,33 @@ fn an_adjustment_layer_motion_leaves_uncovered_counts_its_region() {
     // at half size it also holds the output-sized region and, while that is built, the
     // frame-sized image it is transformed from (larger than the f32 coverage read from it)
     assert_eq!(at(50.0), canvas + 3 * canvas + canvas + canvas);
+}
+
+#[test]
+fn a_subclip_frame_blend_is_estimated_at_its_parent_media_rate() {
+    // a 24 fps file on a sequence at the default 23.976: `ProjectItem::frame_rate` gives a subclip
+    // the default too, but the renderer blends at the parent's 24 fps (`media_interpolation`)
+    let rate = FrameRate::default();
+    assert_ne!(rate, FrameRate::FPS_24);
+    let at = |mode: filmcraft_project::TimeInterpolation| {
+        let (mut p, first) = project((3840, 2160), 50.0);
+        let media = p.sequence(first).unwrap().video_tracks[0].items[0].item;
+        let Some(ItemKind::Media(m)) = p.item_mut(media).map(|i| &mut i.kind) else { panic!("media item") };
+        m.info.video.as_mut().unwrap().frame_rate = FrameRate::FPS_24;
+        let span = TimeRange::new(Tick::ZERO, Tick(5 * TICKS_PER_SECOND));
+        let sub = p.add_item("sub", Label::Iris, ItemKind::Subclip { parent: media, range: span, restrict_trims: false }, None);
+        let settings = SequenceSettings { width: 1080, height: 1920, frame_rate: rate, ..Default::default() };
+        let s = p.new_sequence("s24", settings, 1, 0, None);
+        let mut ti = p.make_track_item(sub, TrackKind::Video, Tick::ZERO, span, rate).unwrap();
+        ti.effect_mut("motion").unwrap().param_mut("scale").unwrap().value = ParamValue::Float(50.0);
+        ti.time_interpolation = mode;
+        p.sequence_mut(s).unwrap().video_tracks[0].items.push(ti);
+        // frame 12 at 23.976 is source frame 12.012 at 24 fps: between two source frames
+        frame_working_set(&p, s, rate.tick_of(12), RenderOptions::default())
+    };
+    use filmcraft_project::TimeInterpolation as Ti;
+    let (canvas, decoded, layer) = (img(1080, 1920), 3840 * 2160 * 8, img(1920, 1080));
+    assert_eq!(at(Ti::FrameSampling), canvas + decoded + layer + canvas);
+    // both decoded pictures and both converted ones, as the renderer holds them
+    assert_eq!(at(Ti::FrameBlending), canvas + 2 * decoded + 2 * layer + canvas);
 }
